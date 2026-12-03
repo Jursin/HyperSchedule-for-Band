@@ -51,6 +51,8 @@
 </template>
 
 <script>
+import router from "@system.router"
+
 const preferences = require("../../common/preferences.js")
 const utils = require("../../common/utils.js")
 
@@ -98,6 +100,9 @@ export default {
       position: ""
     },
     sortedTodayCourses: [],
+    targetDate: 0,
+    importScheduleHandler: null,
+    scheduleReloadSeq: 0,
     timer: null
   },
 
@@ -116,6 +121,13 @@ export default {
     this.upcomingWindowMinutes = utils.normalizePreClassMinutes(this.preClassMinutes)
     const offset = Number(this.dayOffset)
     this.dayOffset = Number.isNaN(offset) ? 0 : offset
+    const targetDate = new Date()
+    targetDate.setDate(targetDate.getDate() + this.dayOffset)
+    this.targetDate = Date.UTC(
+      targetDate.getFullYear(),
+      targetDate.getMonth(),
+      targetDate.getDate()
+    )
     this.initTodayCourseIndex()
     this.calculateRemainingTime()
     this.calculateUpcomingReminder()
@@ -181,17 +193,123 @@ export default {
 
   onDestroy() {
     this.stopDetailTimer()
+    this.unregisterScheduleImport()
+    this.scheduleReloadSeq += 1
   },
 
   onHide() {
     this.stopDetailTimer()
+    this.unregisterScheduleImport()
   },
 
   onShow() {
+    this.registerScheduleImport()
+    const now = new Date()
+    const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())
+    this.dayOffset = Math.round((this.targetDate - today) / 86400000)
     this.updateCurrentTime()
+    this.calculateRemainingTime()
+    this.calculateUpcomingReminder()
+    this.calculateNextCourse()
+    const pendingSchedule = this.$app.$def.pendingImportedSchedule
+    if (pendingSchedule) {
+      if (this.importScheduleHandler(pendingSchedule) === true) {
+        this.$app.$def.pendingImportedSchedule = null
+      }
+    }
     if (!this.timer) {
       this.startDetailTimer()
     }
+  },
+
+  registerScheduleImport() {
+    if (!this.importScheduleHandler) {
+      this.importScheduleHandler = (schedule) => {
+        this.reloadImportedSchedule(schedule)
+        const restore = this.$app.$def.homeScrollRestore
+        this.$app.$def.homeScrollRestore = {
+          scrollTop: Number(restore && restore.scrollTop) || 0,
+          reload: true
+        }
+        return true
+      }
+    }
+    this.$app.$def.onScheduleImported = this.importScheduleHandler
+  },
+
+  unregisterScheduleImport() {
+    if (this.$app.$def.onScheduleImported === this.importScheduleHandler) {
+      this.$app.$def.onScheduleImported = null
+    }
+  },
+
+  reloadImportedSchedule(data) {
+    const seq = this.scheduleReloadSeq + 1
+    this.scheduleReloadSeq = seq
+    preferences.getPreferences((pref) => {
+      if (seq !== this.scheduleReloadSeq) {
+        return
+      }
+      const schedule = utils.normalizeScheduleData(data)
+      const now = new Date()
+      const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())
+      this.dayOffset = Math.round((this.targetDate - today) / 86400000)
+      const targetDate = new Date()
+      targetDate.setDate(targetDate.getDate() + this.dayOffset)
+      const targetDay = targetDate.getDay() || 7
+      const targetWeek = utils.weekFromStart(schedule.config.semesterStartDate, targetDate)
+      const slotMap = {}
+      for (let i = 0; i < schedule.timeSlots.length; i += 1) {
+        slotMap[schedule.timeSlots[i].number] = schedule.timeSlots[i]
+      }
+
+      const courses = []
+      for (let i = 0; i < schedule.courses.length; i += 1) {
+        const item = schedule.courses[i]
+        if (item.day !== targetDay || (item.weeks || []).indexOf(targetWeek) < 0) {
+          continue
+        }
+        const range = utils.resolveCourseRangeMinutes(item, slotMap)
+        if (!range || !(range.end > range.start)) {
+          continue
+        }
+        courses.push({
+          name: item.name,
+          source: utils.courseSource(item),
+          sectionText: utils.sectionTextOf(item),
+          position:
+            pref.prefixAtSymbol && item.position ? "@" + item.position : item.position || "",
+          teacher: pref.hideTeacher ? "" : item.teacher || "",
+          remark: item.remark || "",
+          timeText: utils.minutesToText(range.start) + "-" + utils.minutesToText(range.end),
+          range,
+          isOngoing: false,
+          progressPercent: 0
+        })
+      }
+
+      const oldCourse = this.course
+      const updatedCourse =
+        courses.find((item) => utils.sameCourseSource(item.source, oldCourse.source)) ||
+        courses.find((item) => item.name === oldCourse.name && item.position === oldCourse.position)
+      if (!updatedCourse) {
+        utils.showToast("当前课程已不在新课表中")
+        router.back()
+        return
+      }
+
+      this.todayCourses = courses
+      this.course = updatedCourse
+      this.preClassMinutes = schedule.config.preClassMinutes
+      this.upcomingWindowMinutes = utils.normalizePreClassMinutes(this.preClassMinutes)
+      this.themeColor = pref.themeColor
+      this.hideRemark = pref.hideRemark === true
+      this.initTodayCourseIndex()
+      this.updateCurrentTime()
+      this.calculateRemainingTime()
+      this.calculateUpcomingReminder()
+      this.calculateNextCourse()
+    })
   },
 
   updateCurrentTime() {

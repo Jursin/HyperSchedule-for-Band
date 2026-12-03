@@ -8,7 +8,6 @@ const utils = require("./common/utils.js")
 
 const conn = interconnect.instance()
 
-// 互联消息负载：字符串按 JSON 解析，对象直接用
 function parsePayload(raw) {
   if (typeof raw === "string") {
     try {
@@ -24,13 +23,15 @@ export default {
   onCreate() {
     // 启动时预载偏好，避免页面首帧显示默认主题色
     preferences.getPreferences()
-    // 消息统一在这里接收，页面销毁或还没初始化时也不会丢
     conn.onmessage = (event) => this.onMessage(event)
+  },
+
+  onDestroy() {
+    conn.onmessage = null
   },
 
   onMessage(event) {
     const payload = parsePayload(event && event.data)
-    // 手机查设备信息的回传，其余按课表导入处理
     if (payload && payload.type === "query_device") {
       this.replyDeviceInfo()
       return
@@ -80,10 +81,14 @@ export default {
       const names = schedule.courses.map((item) => item.name)
       const count = names.filter((name, index) => names.indexOf(name) === index).length
       utils.showToast("已导入" + count + "门课程")
-      // 首页在 onInit 里注册，用来即时刷新界面
-      const handler = this.$def && this.$def.onScheduleImported
-      if (typeof handler === "function") {
-        handler(schedule)
+      const appDef = this.$def
+      if (!appDef) {
+        return
+      }
+      appDef.pendingImportedSchedule = schedule
+      const handler = appDef.onScheduleImported
+      if (typeof handler === "function" && handler(schedule) === true) {
+        appDef.pendingImportedSchedule = null
       }
     })
   }

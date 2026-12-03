@@ -36,9 +36,9 @@
             <block for="{{ course in group.courses }}">
               <div class="course-row">
                 <div
-                  id="ongoingAnchor"
+                  id="nextCourseAnchor"
                   class="course-anchor"
-                  if="{{ course.isOngoingAnchor }}"
+                  if="{{ course.isNextCourseAnchor }}"
                 ></div>
                 <div
                   class="course-card {{ centerHomeText ? 'course-card-centered' : '' }}"
@@ -115,10 +115,11 @@ import router from "@system.router"
 
 const preferences = require("../../common/preferences.js")
 const utils = require("../../common/utils.js")
+
 // 左右切换日期的上限
 const DAY_OFFSET_MAX = 180
 
-const ONGOING_STATIC_ANCHOR_ID = "ongoingAnchor"
+const NEXT_COURSE_STATIC_ANCHOR_ID = "nextCourseAnchor"
 const ONGOING_ANCHOR_MARGIN = 8
 const SCROLL_RESUME_DELAY = 50
 
@@ -130,34 +131,6 @@ function formatDate(date) {
   const m = (date.getMonth() + 1 + "").padStart(2, "0")
   const d = (date.getDate() + "").padStart(2, "0")
   return y + "-" + m + "-" + d
-}
-
-// 周次以周一为界
-function mondayOf(date) {
-  const monday = new Date(formatDate(date) + "T00:00:00")
-  monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7))
-  return monday
-}
-
-function weekFromStart(startDate, targetDate) {
-  if (!startDate) {
-    return 0
-  }
-  const start = mondayOf(new Date(startDate + "T00:00:00"))
-  if (isNaN(start.getTime())) {
-    return 0
-  }
-  const target = mondayOf(targetDate instanceof Date ? targetDate : new Date())
-  // 按日历天算，绕开夏令时导致的 23 / 25 小时日
-  const diffDays = Math.round(
-    (Date.UTC(target.getFullYear(), target.getMonth(), target.getDate()) -
-      Date.UTC(start.getFullYear(), start.getMonth(), start.getDate())) /
-      86400000
-  )
-  if (diffDays < 0) {
-    return -1
-  }
-  return Math.floor(diffDays / 7) + 1
 }
 
 function dayText(day) {
@@ -181,10 +154,6 @@ function formatMonthDay(date) {
   return m + "-" + d
 }
 
-function minutesToText(minutes) {
-  return utils.pad2(Math.floor(minutes / 60)) + ":" + utils.pad2(minutes % 60)
-}
-
 // 已结束课程整卡文字透明度
 const ENDED_TEXT_ALPHA = 0.45
 
@@ -201,38 +170,6 @@ function hexToRgba(hex, alpha) {
     return "rgba(255, 255, 255, " + alpha + ")"
   }
   return "rgba(" + r + ", " + g + ", " + b + ", " + alpha + ")"
-}
-
-function timeRange(startText, endText) {
-  const start = utils.timeToMinutes(startText)
-  const end = utils.timeToMinutes(endText)
-  if (start === null || end === null) {
-    return null
-  }
-  return {start, end}
-}
-
-// 自定义时间优先，否则取起止节次的作息时间
-function resolveCourseRangeMinutes(item, startSlot, endSlot) {
-  if (item.isCustomTime === true && item.customStartTime && item.customEndTime) {
-    return timeRange(item.customStartTime, item.customEndTime)
-  }
-  if (startSlot && endSlot) {
-    return timeRange(startSlot.startTime, endSlot.endTime)
-  }
-  return null
-}
-
-function sectionTextOf(item) {
-  if (item.isCustomTime === true) {
-    return ""
-  }
-  const start = Number(item.startSection)
-  const end = Number(item.endSection)
-  if (!(start > 0)) {
-    return ""
-  }
-  return end > start ? "第" + start + "-" + end + "节" : "第" + start + "节"
 }
 
 // 按当前时刻刷新「进行中」「已结束」与进度，值没变就不写
@@ -288,6 +225,7 @@ export default {
     hasCourses: false,
     notStarted: false,
     semesterEnded: false,
+    beforeStart: false,
     configMissing: false,
     morningSplit: DEFAULT_SPLITS.morning,
     eveningSplit: DEFAULT_SPLITS.evening,
@@ -302,10 +240,11 @@ export default {
     currentTime: "",
     todayDate: formatDate(new Date()),
     timerId: 0,
+    importScheduleHandler: null,
     scrollTop: 0,
     scrollIntent: "",
     restoreScrollTop: 0,
-    hasOngoingAnchor: false,
+    hasNextCourseAnchor: false,
     hasShown: false,
     leftByNavigation: false,
     suspendScrollTracking: false,
@@ -315,26 +254,32 @@ export default {
 
   onInit() {
     this.startTicking()
-    this.bindImportRefresh()
     this.bindPreferencesRefresh()
   },
 
   onDestroy() {
     utils.stopClock(this)
+    this.unregisterImportRefresh()
     if (this.scrollResumeTimer) {
       clearTimeout(this.scrollResumeTimer)
       this.scrollResumeTimer = 0
     }
-    this.$app.$def.onScheduleImported = null
     this.$app.$def.onPreferencesChanged = null
   },
 
   onHide() {
     utils.stopClock(this)
+    this.unregisterImportRefresh()
   },
 
   onShow() {
+    this.bindImportRefresh()
     this.startTicking()
+    const pendingSchedule = this.$app.$def.pendingImportedSchedule
+    if (pendingSchedule) {
+      this.applyImportedSchedule(pendingSchedule)
+      return
+    }
     if (this.decideScrollOnShow()) {
       this.loadSchedule()
     } else {
@@ -398,6 +343,28 @@ export default {
     }
   },
 
+  bindImportRefresh() {
+    if (!this.importScheduleHandler) {
+      this.importScheduleHandler = (schedule) => {
+        this.applyImportedSchedule(schedule)
+        return true
+      }
+    }
+    this.$app.$def.onScheduleImported = this.importScheduleHandler
+  },
+
+  unregisterImportRefresh() {
+    if (this.$app.$def.onScheduleImported === this.importScheduleHandler) {
+      this.$app.$def.onScheduleImported = null
+    }
+  },
+
+  applyImportedSchedule(schedule) {
+    this.$app.$def.pendingImportedSchedule = null
+    this.scheduleData = schedule
+    this.selectOffsetDays(0)
+  },
+
   // 左右箭头按天翻，点日期回到今天
   goPrevDay() {
     this.selectOffsetDays(this.selectedOffsetDays - 1)
@@ -423,14 +390,6 @@ export default {
     router.push({
       uri: "/pages/settings"
     })
-  },
-
-  // app.ux 收到推送后回调这里，刷新界面并回到今天
-  bindImportRefresh() {
-    this.$app.$def.onScheduleImported = (schedule) => {
-      this.scheduleData = schedule
-      this.selectOffsetDays(0)
-    }
   },
 
   bindPreferencesRefresh() {
@@ -505,6 +464,8 @@ export default {
     this.selectedDateText = formatMonthDay(selectedDate)
     this.selectedDay = dayOfWeekFromDate(selectedDate)
     this.selectedDayText = dayText(this.selectedDay)
+    const startDate = config.semesterStartDate
+    this.beforeStart = !!startDate && formatDate(selectedDate) < startDate
 
     const semesterTotalWeeks = Number(config.semesterTotalWeeks)
     this.configMissing = !config.semesterStartDate || !(semesterTotalWeeks > 0)
@@ -516,7 +477,7 @@ export default {
       this.displayCourses = []
       this.courseGroups = []
       this.hasCourses = false
-      this.hasOngoingAnchor = false
+      this.hasNextCourseAnchor = false
       this.applyScrollDecision()
       return
     }
@@ -525,8 +486,9 @@ export default {
     this.eveningSplit = splits.evening
 
     // 以配置的学期周数为学期结束依据
-    this.currentWeek = weekFromStart(config.semesterStartDate, selectedDate)
-    this.notStarted = this.currentWeek < 0
+    this.currentWeek = utils.weekFromStart(config.semesterStartDate, selectedDate)
+    // 开学日期之前那几天同样算「暂未开学」
+    this.notStarted = this.currentWeek < 0 || this.beforeStart
     this.semesterEnded = this.currentWeek > semesterTotalWeeks
     this.currentWeekText = this.notStarted ? "-" : String(this.currentWeek)
     this.refreshCourses()
@@ -546,14 +508,14 @@ export default {
     for (let i = 0; i < courses.length; i += 1) {
       const item = courses[i]
       // 周次缺失或本周没有这门课
-      if (item.day !== this.selectedDay || (item.weeks || []).indexOf(this.currentWeek) < 0) {
+      if (
+        this.beforeStart ||
+        item.day !== this.selectedDay ||
+        (item.weeks || []).indexOf(this.currentWeek) < 0
+      ) {
         continue
       }
-      const range = resolveCourseRangeMinutes(
-        item,
-        slotMap[item.startSection],
-        slotMap[item.endSection]
-      )
+      const range = utils.resolveCourseRangeMinutes(item, slotMap)
       // 手机端推送前已校验节次与时间，这里仅防脏数据
       if (!range) {
         console.warn("课程缺少时间区间，已跳过：" + item.name)
@@ -561,16 +523,18 @@ export default {
       }
       const course = {
         name: item.name,
-        sectionText: sectionTextOf(item),
+        source: utils.courseSource(item),
+        sectionText: utils.sectionTextOf(item),
         position: this.prefixAtSymbol && item.position ? "@" + item.position : item.position || "",
         teacher: this.hideTeacher ? "" : item.teacher || "",
         remark: item.remark || "",
-        timeText: minutesToText(range.start) + "-" + minutesToText(range.end),
+        timeText: utils.minutesToText(range.start) + "-" + utils.minutesToText(range.end),
         // 详情页与排序、分组都用这份区间，不再反解析文本
         range: range,
         isOngoing: false,
         isUpcoming: false,
         isEnded: false,
+        isNextCourseAnchor: false,
         timeColor: this.themeColor,
         progressPercent: 0
       }
@@ -595,7 +559,18 @@ export default {
       {title: "下午", courses: []},
       {title: "晚上", courses: []}
     ]
-    this.hasOngoingAnchor = false
+    this.hasNextCourseAnchor = false
+    let nextCourseIndex = -1
+    for (let i = 0; i < target.length; i += 1) {
+      if (target[i].isEnded) {
+        nextCourseIndex = i + 1
+      }
+    }
+    if (nextCourseIndex > 0 && nextCourseIndex < target.length) {
+      target[nextCourseIndex].isNextCourseAnchor = true
+      this.hasNextCourseAnchor = true
+    }
+
     for (let i = 0; i < target.length; i += 1) {
       const start = target[i].range.start
       if (start < this.morningSplit) {
@@ -604,16 +579,6 @@ export default {
         groups[1].courses.push(target[i])
       } else {
         groups[2].courses.push(target[i])
-      }
-    }
-    for (let g = 0; g < groups.length; g += 1) {
-      const rows = groups[g].courses
-      for (let i = 0; i < rows.length; i += 1) {
-        rows[i].isOngoingAnchor =
-          !this.hasOngoingAnchor && (rows[i].isOngoing || rows[i].isUpcoming)
-        if (rows[i].isOngoingAnchor) {
-          this.hasOngoingAnchor = true
-        }
       }
     }
     this.courseGroups = groups
@@ -681,10 +646,8 @@ export default {
         return
       }
       if (intent === "locate") {
-        if (this.hasOngoingAnchor) {
-          this.locateOngoing(scroller, seq)
-        } else {
-          this.safeScrollTo(scroller, 0)
+        if (this.hasNextCourseAnchor) {
+          this.locateNextCourse(scroller, seq)
         }
         return
       }
@@ -698,7 +661,7 @@ export default {
     }
   },
 
-  locateOngoing(scroller, seq) {
+  locateNextCourse(scroller, seq) {
     const finish = (top) => {
       if (seq !== this.scrollDecisionSeq) {
         return
@@ -707,7 +670,7 @@ export default {
     }
     let anchor = null
     try {
-      anchor = this.$element(ONGOING_STATIC_ANCHOR_ID)
+      anchor = this.$element(NEXT_COURSE_STATIC_ANCHOR_ID)
     } catch (err) {
       anchor = null
     }

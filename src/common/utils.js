@@ -73,6 +73,81 @@ function normalizeScheduleData(data) {
   }
 }
 
+function weekFromStart(startDate, targetDate) {
+  if (!startDate) {
+    return 0
+  }
+  const start = new Date(startDate + "T00:00:00")
+  if (Number.isNaN(start.getTime())) {
+    return 0
+  }
+  start.setDate(start.getDate() - ((start.getDay() + 6) % 7))
+  const target = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate())
+  target.setDate(target.getDate() - ((target.getDay() + 6) % 7))
+  const diffDays = Math.round(
+    (Date.UTC(target.getFullYear(), target.getMonth(), target.getDate()) -
+      Date.UTC(start.getFullYear(), start.getMonth(), start.getDate())) /
+      86400000
+  )
+  return diffDays < 0 ? -1 : Math.floor(diffDays / 7) + 1
+}
+
+function sectionTextOf(item) {
+  if (item.isCustomTime === true) {
+    return ""
+  }
+  const start = Number(item.startSection)
+  const end = Number(item.endSection)
+  if (!(start > 0)) {
+    return ""
+  }
+  return end > start ? "第" + start + "-" + end + "节" : "第" + start + "节"
+}
+
+function resolveCourseRangeMinutes(item, slotMap) {
+  let startText = item.customStartTime
+  let endText = item.customEndTime
+  if (item.isCustomTime !== true || !startText || !endText) {
+    const startSlot = slotMap[item.startSection]
+    const endSlot = slotMap[item.endSection]
+    startText = startSlot && startSlot.startTime
+    endText = endSlot && endSlot.endTime
+  }
+  const start = timeToMinutes(startText)
+  const end = timeToMinutes(endText)
+  return start !== null && end !== null ? {start, end} : null
+}
+
+function minutesToText(minutes) {
+  return pad2(Math.floor(minutes / 60)) + ":" + pad2(minutes % 60)
+}
+
+function courseSource(item) {
+  return {
+    name: item.name,
+    day: item.day,
+    isCustomTime: item.isCustomTime === true,
+    startSection: item.startSection,
+    endSection: item.endSection,
+    customStartTime: item.customStartTime || "",
+    customEndTime: item.customEndTime || ""
+  }
+}
+
+function sameCourseSource(left, right) {
+  if (!left || !right || left.name !== right.name || left.day !== right.day) {
+    return false
+  }
+  if (left.isCustomTime || right.isCustomTime) {
+    return (
+      left.isCustomTime === right.isCustomTime &&
+      left.customStartTime === right.customStartTime &&
+      left.customEndTime === right.customEndTime
+    )
+  }
+  return left.startSection === right.startSection && left.endSection === right.endSection
+}
+
 // 读取本地课表，数据损坏或不存在时返回空表
 function readSchedule(callback) {
   storage.get({
@@ -150,21 +225,24 @@ function minutesOfDay() {
   return now.getHours() * 60 + now.getMinutes()
 }
 
-// onTick 每拍回调一次，用于让「进行中」与进度条跟着时间走
+// 启动时立即刷新，后续在每分钟边界更新
 function startClock(vm, onTick) {
   stopClock(vm)
-  vm.currentTime = formatTime(new Date())
-  vm.timerId = setInterval(() => {
-    vm.currentTime = formatTime(new Date())
+  const tick = () => {
+    const now = new Date()
+    vm.currentTime = formatTime(now)
+    const delay = (60 - now.getSeconds()) * 1000 - now.getMilliseconds()
+    vm.timerId = setTimeout(tick, delay)
     if (typeof onTick === "function") {
       onTick()
     }
-  }, 30000)
+  }
+  tick()
 }
 
 function stopClock(vm) {
   if (vm.timerId) {
-    clearInterval(vm.timerId)
+    clearTimeout(vm.timerId)
     vm.timerId = 0
   }
 }
@@ -179,6 +257,12 @@ module.exports = {
   normalizePreClassMinutes,
   periodSplits,
   normalizeScheduleData,
+  weekFromStart,
+  sectionTextOf,
+  resolveCourseRangeMinutes,
+  minutesToText,
+  courseSource,
+  sameCourseSource,
   readSchedule,
   saveSchedule,
   clearSchedule,

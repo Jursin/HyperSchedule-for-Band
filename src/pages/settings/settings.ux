@@ -86,6 +86,7 @@ export default {
         utils.showToast("清除失败")
         return
       }
+      this.$app.$def.homeScrollRestore = {scrollTop: 0, reload: true}
       // 清除成功后震动一次
       try {
         vibrator.vibrate({mode: "short"})

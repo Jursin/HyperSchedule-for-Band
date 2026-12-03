@@ -14,6 +14,25 @@ const DEFAULT_PREFERENCES = {
 
 // 内存缓存：应用启动时预载，页面同步读取首帧主题色
 let cachedPrefs = null
+const preferenceOperations = []
+let preferenceOperationRunning = false
+
+function enqueuePreferenceOperation(operation) {
+  preferenceOperations.push(operation)
+  runNextPreferenceOperation()
+}
+
+function runNextPreferenceOperation() {
+  if (preferenceOperationRunning || preferenceOperations.length === 0) {
+    return
+  }
+  preferenceOperationRunning = true
+  const operation = preferenceOperations.shift()
+  operation(() => {
+    preferenceOperationRunning = false
+    runNextPreferenceOperation()
+  })
+}
 
 function parsePreferences(raw) {
   let pref = {}
@@ -41,63 +60,71 @@ function getCachedThemeColor() {
 
 // 读取偏好，回调返回 { themeColor, hideTeacher, centerHomeText, prefixAtSymbol, hideRemark }
 function getPreferences(callback) {
-  const done = (pref) => {
-    cachedPrefs = pref
-    if (callback) {
-      callback(pref)
+  enqueuePreferenceOperation((done) => {
+    const finish = (pref) => {
+      cachedPrefs = pref
+      done()
+      if (callback) {
+        callback(pref)
+      }
     }
-  }
-  storage.get({
-    key: PREFERENCE_KEY,
-    success: (raw) => done(parsePreferences(raw)),
-    fail: () => done(Object.assign({}, DEFAULT_PREFERENCES))
+    storage.get({
+      key: PREFERENCE_KEY,
+      success: (raw) => finish(parsePreferences(raw)),
+      fail: () => finish(Object.assign({}, DEFAULT_PREFERENCES))
+    })
   })
 }
 
 // 合并写入偏好，回调接收是否成功
 function setPreferences(patch, callback) {
-  const write = (pref) => {
-    storage.set({
-      key: PREFERENCE_KEY,
-      value: JSON.stringify(pref),
-      success: () => {
-        cachedPrefs = pref
-        if (callback) {
-          callback(true)
+  const update = Object.assign({}, patch)
+  enqueuePreferenceOperation((done) => {
+    const write = (pref) => {
+      storage.set({
+        key: PREFERENCE_KEY,
+        value: JSON.stringify(pref),
+        success: () => {
+          cachedPrefs = pref
+          done()
+          if (callback) {
+            callback(true)
+          }
+        },
+        fail: () => {
+          done()
+          if (callback) {
+            callback(false)
+          }
         }
-      },
-      fail: () => {
-        if (callback) {
-          callback(false)
-        }
-      }
-    })
-  }
-  storage.get({
-    key: PREFERENCE_KEY,
-    success: (raw) => {
-      write(Object.assign(parsePreferences(raw), patch))
-    },
-    fail: () => {
-      write(Object.assign({}, DEFAULT_PREFERENCES, patch))
+      })
     }
+    storage.get({
+      key: PREFERENCE_KEY,
+      success: (raw) => write(Object.assign(parsePreferences(raw), update)),
+      fail: () => write(Object.assign({}, DEFAULT_PREFERENCES, update))
+    })
   })
 }
 
 // 清空应用存储并重置偏好状态
 function resetAllData(callback) {
-  storage.clear({
-    success: () => {
-      cachedPrefs = Object.assign({}, DEFAULT_PREFERENCES)
-      if (callback) {
-        callback(true)
+  enqueuePreferenceOperation((done) => {
+    storage.clear({
+      success: () => {
+        cachedPrefs = Object.assign({}, DEFAULT_PREFERENCES)
+        done()
+        if (callback) {
+          callback(true)
+        }
+      },
+      fail: () => {
+        done()
+        if (callback) {
+          callback(false)
+        }
       }
-    },
-    fail: () => {
-      if (callback) {
-        callback(false)
-      }
-    }
+    })
   })
 }
 
